@@ -18,6 +18,7 @@ from typing import Dict, Any, List, Optional
 from pathlib import Path
 
 from backend.crypto.vault import seal_vault, open_vault
+from backend.crypto.wire import pack_package, unpack_package
 
 DB_PATH = Path(__file__).resolve().parent.parent / "quantumshield.db"
 SCHEMA_VERSION = "2"   # v2: sealed vaults, manifest columns, replay-safe ids
@@ -93,6 +94,16 @@ def init_db():
             package_size_bytes INTEGER NOT NULL,
             status TEXT DEFAULT 'pending',
             created_at REAL NOT NULL
+        )
+    """)
+
+    # Binary QSPK packages (v1.2). New transfers are stored here; v1.1 rows keep
+    # their JSON in transfers.package_json and remain readable.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS transfer_blobs (
+            package_id TEXT PRIMARY KEY,
+            package_blob BLOB NOT NULL,
+            FOREIGN KEY (package_id) REFERENCES transfers(package_id)
         )
     """)
 
@@ -174,37 +185,52 @@ def create_user(
     conn.close()
 
 
+def _user_row(r) -> Dict[str, Any]:
+    return {
+        "user_id": r["user_id"],
+        "display_name": r["display_name"],
+        "profile": r["profile"],
+        "public_keys": json.loads(r["public_keys_json"]),
+        "created_at": r["created_at"],
+        # Client-managed identities keep their private keys in the client app;
+        # the server has no vault for them at all.
+        "client_managed": r["has_vault"] == 0,
+    }
+
+
+_USER_SELECT = """
+    SELECT u.*, CASE WHEN v.user_id IS NULL THEN 0 ELSE 1 END AS has_vault
+    FROM users u LEFT JOIN client_vaults v ON v.user_id = u.user_id
+"""
+
+
 def get_user(user_id: str) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
-    cursor = conn.cursor()
-    row = cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    row = conn.execute(_USER_SELECT + " WHERE u.user_id = ?", (user_id,)).fetchone()
     conn.close()
-    if not row:
-        return None
-    return {
-        "user_id": row["user_id"],
-        "display_name": row["display_name"],
-        "profile": row["profile"],
-        "public_keys": json.loads(row["public_keys_json"]),
-        "created_at": row["created_at"],
-    }
+    return _user_row(row) if row else None
 
 
 def get_all_users() -> List[Dict[str, Any]]:
     conn = get_db_connection()
-    cursor = conn.cursor()
-    rows = cursor.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+    rows = conn.execute(_USER_SELECT + " ORDER BY u.created_at ASC").fetchall()
     conn.close()
-    return [
-        {
-            "user_id": r["user_id"],
-            "display_name": r["display_name"],
-            "profile": r["profile"],
-            "public_keys": json.loads(r["public_keys_json"]),
-            "created_at": r["created_at"],
-        }
-        for r in rows
-    ]
+    return [_user_row(r) for r in rows]
+
+
+def create_public_user(user_id: str, display_name: str, profile: str, public_keys: Dict[str, Any]):
+    """Registers a client-managed identity: public keys only, no private material on the server."""
+    conn = get_db_connection()
+    try:
+        conn.execute("""
+            INSERT INTO users (user_id, display_name, profile, public_keys_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (user_id, display_name, profile, json.dumps(public_keys), time.time()))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        raise UserExistsError(f"Identity '{user_id}' already exists; keys cannot be overwritten")
+    finally:
+        conn.close()
 
 
 def get_sealed_vault(user_id: str) -> Optional[Dict[str, Any]]:
@@ -244,7 +270,7 @@ def store_transfer_package(
     if not signed_id or package_id != signed_id or package_data.get("package_id") != signed_id:
         raise ValueError("Package ID does not match the signed transfer ID")
 
-    package_json = json.dumps(package_data)
+    blob = pack_package(package_data)
     conn = get_db_connection()
     cursor = conn.cursor()
     existing = cursor.execute("SELECT package_id FROM transfers WHERE package_id = ?", (signed_id,)).fetchone()
@@ -255,15 +281,16 @@ def store_transfer_package(
     cursor.execute("""
         INSERT INTO transfers (package_id, sender_id, recipient_id, profile, manifest_json,
                                package_json, package_size_bytes, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?)
-    """, (signed_id, sender_id, recipient_id, profile, json.dumps(manifest),
-          package_json, len(package_json), time.time()))
+        VALUES (?, ?, ?, ?, ?, '', ?, 'available', ?)
+    """, (signed_id, sender_id, recipient_id, profile, json.dumps(manifest), len(blob), time.time()))
+    cursor.execute("INSERT INTO transfer_blobs (package_id, package_blob) VALUES (?, ?)", (signed_id, blob))
     conn.commit()
     conn.close()
 
 
 def delete_transfer_package(package_id: str):
     conn = get_db_connection()
+    conn.execute("DELETE FROM transfer_blobs WHERE package_id = ?", (package_id,))
     conn.execute("DELETE FROM transfers WHERE package_id = ?", (package_id,))
     conn.commit()
     conn.close()
@@ -306,12 +333,27 @@ def get_all_transfers() -> List[Dict[str, Any]]:
 def get_transfer_package(package_id: str) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
     row = conn.execute("SELECT * FROM transfers WHERE package_id = ?", (package_id,)).fetchone()
+    blob_row = conn.execute("SELECT package_blob FROM transfer_blobs WHERE package_id = ?", (package_id,)).fetchone()
     conn.close()
     if not row:
         return None
     out = _summary_row(row)
-    out["package_data"] = json.loads(row["package_json"])
+    out["package_data"] = (unpack_package(bytes(blob_row["package_blob"])) if blob_row
+                           else json.loads(row["package_json"]))
     return out
+
+
+def get_transfer_blob(package_id: str) -> Optional[bytes]:
+    """The stored package in QSPK binary form (v1.1 JSON rows are converted on the fly)."""
+    conn = get_db_connection()
+    blob_row = conn.execute("SELECT package_blob FROM transfer_blobs WHERE package_id = ?", (package_id,)).fetchone()
+    row = conn.execute("SELECT package_json FROM transfers WHERE package_id = ?", (package_id,)).fetchone()
+    conn.close()
+    if blob_row:
+        return bytes(blob_row["package_blob"])
+    if row and row["package_json"]:
+        return pack_package(json.loads(row["package_json"]))
+    return None
 
 
 # ==============================================================================
@@ -339,6 +381,25 @@ def store_encrypted_message(
     """, (message_id, sender_id, recipient_id, profile, json.dumps(payload), time.time()))
     conn.commit()
     conn.close()
+
+
+def get_messages_for_recipient(recipient_id: str) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT * FROM messages WHERE recipient_id = ? ORDER BY timestamp ASC", (recipient_id,)
+    ).fetchall()
+    conn.close()
+    return [
+        {
+            "message_id": r["message_id"],
+            "sender_id": r["sender_id"],
+            "recipient_id": r["recipient_id"],
+            "profile": r["profile"],
+            "payload": json.loads(r["payload_json"]),
+            "timestamp": r["timestamp"],
+        }
+        for r in rows
+    ]
 
 
 def get_messages_between(user1: str, user2: str) -> List[Dict[str, Any]]:

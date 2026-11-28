@@ -1,4 +1,23 @@
-# QuantumShield v1.1: Security Review & Changes
+# QuantumShield: Security Review & Changes
+
+## v1.2 (end-to-end client, binary wire format, algorithm comparison)
+
+| Change | Why it matters | Verified by |
+|---|---|---|
+| **End-to-end client app** (`client/qs_client.py`): keys generated, sealed and used only on the user's machine; server gets public keys + ciphertext | Removes the biggest v1.1 limitation (the server performed the crypto and saw passwords/unlocked keys) | `test_client.py`: round trip, server holds no client keys, wrong recipient fails |
+| **Trust-on-first-use key pinning** in the client | A lying key directory (server swapping a contact's public key) is refused after first contact | `test_key_substitution_by_server_is_detected` |
+| **Proof-of-possession registration** | Nobody can register a key pair they do not hold | `test_server_rejects_forged_registration_and_tampered_upload` |
+| **Server-side key-free integrity check on upload** (`TransferEnvelope.verify_without_keys`) | Tampered or unsigned packages are refused before storage; recipient still re-verifies | same test, `test_server_side_key_free_check` |
+| **QSPK binary wire format** (`crypto/wire.py`), binary storage in the DB, `/download` endpoint | Package size halves (+0.1-0.6% overhead instead of +100%), ~3x faster serialisation; strict parser | `test_wire.py` (round trip, size, 6 malformed inputs, bit flips) |
+| **Safe output filenames** in the client | A sender-chosen filename like `..\\..\\evil.dll` cannot write outside the output folder | `test_filename_cannot_escape_output_dir` |
+| **Algorithm comparison sweep** (`algorithm_comparison.py`): 14 KEMs / signatures with sizes, NIST level, timings | Justifies the choice of ML-KEM-768 + ML-DSA-65 with measured data | Benchmarking tab, `/api/benchmarks/algorithms` |
+| Web and client identities interoperate | Same protocol on both paths | `test_web_and_client_users_interoperate` |
+
+Database: additive only (new `transfer_blobs` table); v1.1 packages remain readable. Tests: 46 (was 33).
+
+---
+
+# v1.1: Security Review & Changes
 
 This file records the problems found in v1.0, how each was fixed, and how each fix is verified.
 Protocol version strings changed to `QuantumShield-1.1` / `QuantumShield-Msg-1.1`; v1.0 packages are rejected.
@@ -47,6 +66,7 @@ Re-run on your own machines for the final numbers.
 ## 4. Remaining limitations (honest scope)
 1. The server performs the cryptography and briefly sees passwords and unlocked keys; vault sealing protects keys **at rest** only. Next step: client-side crypto.
 2. No forward secrecy (long-term KEM keys). Next step: signed, rotating prekeys as in Signal PQXDH.
+   (v1.2 note: item 1 is solved for the client app; item 5 is solved by QSPK; item 3 is mitigated by TOFU pinning in the client.)
 3. Public keys are self-certified; fingerprint comparison is manual.
 4. Approximate file size remains visible (chunk count). Next step: padding.
 5. Hex-in-JSON wire format. Next step: binary framing.

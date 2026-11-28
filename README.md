@@ -19,7 +19,7 @@ Modern internet communication and secure storage protocols rely on public-key cr
 4. **AES-256-GCM** (*NIST SP 800-38D*): Authenticated chunked encryption with unique per-chunk nonces and anti-reordering Additional Authenticated Data (AAD).
 5. **HKDF-SHA-256** (*RFC 5869*): Context-bound subkey derivation preventing cross-protocol key reuse.
 
-Private keys are stored only **password-sealed** (scrypt + AES-256-GCM). The platform provides a signed cryptographic envelope with encrypted file metadata, a ciphertext-only store-and-forward service, a live adversarial mutation studio, and an automated benchmarking engine comparing **Classical**, **Post-Quantum**, and **Hybrid** configurations on identical workloads.
+It runs in two modes: a **web demo** (keys sealed with the user's password on the server) and a true **end-to-end client app** (`client/qs_client.py`) where keys are generated, stored, and used only on the user's machine and the server sees nothing but public keys and ciphertext. Packages travel in a compact binary format (QSPK). The platform provides a signed cryptographic envelope with encrypted file metadata, a ciphertext-only store-and-forward service, a live adversarial mutation studio, and an automated benchmarking engine comparing **Classical**, **Post-Quantum**, and **Hybrid** configurations on identical workloads.
 
 ---
 
@@ -51,7 +51,7 @@ Private keys are stored only **password-sealed** (scrypt + AES-256-GCM). The pla
 +----------------------------------------------------------------------------------------------------+
 |                                 TRANSFER SERVER (ciphertext store)                                 |
 |   - Stores & forwards encrypted transfer packages and public key fingerprints                      |
-|   - Stores only ciphertext and password-sealed key vaults (see section 8 for limitations)         |
+|   - Stores only ciphertext and password-sealed key vaults (see section 11 for limitations)        |
 |   - Replay detection on the signed transfer ID & audit trail logging                              |
 +-------------------------------+--------------------------------------------------------------------+
                                 | (HTTP REST API; use a TLS reverse proxy for deployment)
@@ -105,7 +105,7 @@ $$ss_{\text{hybrid}} = \text{HKDF-SHA-256}\Big(\text{IKM} = ss_{\text{pq}} \,\|\
 
 ## 4. Threat Model & Security Validation Matrix
 
-**Adversary:** controls the network and the stored packages (can read, modify, drop, reorder, replay), can steal the database file, can run its own identities, and can obtain any public key and any signed package. **Out of scope / limitations:** see section 8.
+**Adversary:** controls the network and the stored packages (can read, modify, drop, reorder, replay), can steal the database file, can run its own identities, and can obtain any public key and any signed package. **Out of scope / limitations:** see section 11.
 
 The suite (`backend/security_tester.py`, button in the Attack Studio, `POST /api/security/run-tests`) performs each attack and passes only when it is rejected. Results are produced at runtime for the selected profile.
 
@@ -147,7 +147,56 @@ Add `102400` to `file_sizes_kb` for the 100 MB workload (slow). Supported sizes:
 
 ---
 
-## 6. Project Structure
+## 6. End-to-End Client App (v1.2)
+
+The web UI is convenient for demos, but there the server performs the cryptography. The client app removes that trust:
+
+| Step | Where it happens |
+|---|---|
+| Key generation | Your machine |
+| Private-key storage | Your machine (`~/.quantumshield/<user>.vault.json`, sealed with scrypt + AES-256-GCM) |
+| Encrypt + sign / verify + decrypt | Your machine (same envelope code as the server) |
+| What the server receives | Public keys, a proof-of-possession signature, QSPK ciphertext packages |
+| Contact keys | **Trust-on-first-use pinning**: if the server later hands out a different key for a contact, the client refuses to continue |
+
+```bash
+# with the server running (python run.py), from the project root:
+python client/qs_client.py register carol --name "Carol" --profile hybrid
+python client/qs_client.py register dave  --name "Dave"  --profile hybrid
+python client/qs_client.py send carol --to dave path/to/report.pdf
+python client/qs_client.py inbox dave
+python client/qs_client.py receive dave <package_id> --out received
+python client/qs_client.py msg carol --to dave "hello"
+python client/qs_client.py read dave
+python client/qs_client.py fingerprint carol --peer dave
+```
+
+Client identities appear in the Key Registry as **End-to-end (client app)**. Web and client identities with the same suite can exchange files in both directions.
+
+Server-side guarantees for uploads (no private keys needed): strict QSPK parsing, sender signature, every ciphertext binding, replay de-duplication on the signed transfer ID. Registration requires a signature with the key being registered, so nobody can register a key pair they do not hold.
+
+## 7. Binary Wire Format (QSPK)
+
+v1.1 sent packages as JSON with hex strings, doubling every ciphertext. QSPK (`backend/crypto/wire.py`) stores the same fields as length-prefixed raw bytes: magic `QSPK`, format version, canonical signed manifest, signature, KEM ciphertext, wrapped DEK, encrypted header, chunks. The chunk index and package ID are implied by position and by the signed manifest, so they cannot be relabelled on the wire. The parser rejects bad magic, unknown versions, truncation, oversize fields and trailing bytes before any cryptography runs.
+
+Measured on a test machine: a 10 MB file is **10.01 MB** as QSPK (+0.1%) vs **20.03 MB** as JSON+hex (+100%), and packing is about 3x faster. The Benchmarking tab shows this comparison for your machine.
+
+## 8. Algorithm Comparison
+
+`backend/algorithm_comparison.py` (button in the Benchmarking tab, or `POST /api/benchmarks/algorithms`) measures, side by side: X25519, ML-KEM-512/768/1024, HQC-1/3 (KEMs) and Ed25519, ML-DSA-44/65/87, Falcon-512/1024, SLH-DSA-SHA2-128f/128s (signatures): sizes, NIST category and median timings. It shows why ML-KEM-768 + ML-DSA-65 is a good default: Category 3 security with small, fast operations, while HQC is about 100x slower with 4-8x larger ciphertexts, Falcon has slow key generation, and SLH-DSA has very large signatures or very slow signing.
+
+**Benchmark on a Release build of liboqs.** On Windows, `liboqs-python` builds liboqs in *Debug* mode by default, which makes every post-quantum algorithm look several times slower than it is. Rebuild in Release before collecting numbers for a report:
+
+```powershell
+cd $env:TEMP
+git clone --depth 1 --branch 0.16.0 https://github.com/open-quantum-safe/liboqs
+Remove-Item -Recurse -Force $HOME\_oqs
+cmake -S liboqs -B liboqs\build -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=$HOME\_oqs
+cmake --build liboqs\build --config Release --parallel
+cmake --install liboqs\build --config Release
+```
+
+## 9. Project Structure
 
 ```
 Project/
@@ -159,16 +208,22 @@ Project/
 │   │   ├── hybrid_combiner.py # X-Wing-style X25519 + ML-KEM-768 KDF combiner
 │   │   ├── profiles.py        # Classical, Post-Quantum, and Hybrid profiles
 │   │   ├── envelope.py        # Signed manifests with ciphertext bindings, encrypted header, chunked AES-GCM
-│   │   └── vault.py           # Password-sealed private-key vaults (scrypt + AES-256-GCM)
+│   │   ├── vault.py           # Password-sealed private-key vaults (scrypt + AES-256-GCM)
+│   │   └── wire.py            # QSPK binary wire format (pack / strict unpack)
 │   ├── database.py            # SQLite storage (transfers, users, messages, security audit logs)
 │   ├── models.py              # Pydantic schemas
 │   ├── corpus_generator.py    # Synthetic test files generator (TXT, CSV, PDF, BIN)
 │   ├── benchmark_runner.py    # Performance benchmarking framework
+│   ├── algorithm_comparison.py # Side-by-side sweep of 14 KEM / signature algorithms
 │   ├── security_tester.py     # Automated attack suite (SEC-01 to SEC-13)
 │   └── tests/
 │       ├── __init__.py
 │       ├── test_crypto.py     # Protocol unit tests (all profiles, tamper, regression, vault)
-│       └── test_api.py        # API integration tests against a temporary database
+│       ├── test_api.py        # API integration tests against a temporary database
+│       ├── test_wire.py       # Binary format: round trip, size, strict parser, tamper
+│       └── test_client.py     # Client app end-to-end against a live server (incl. MITM key swap)
+├── client/
+│   └── qs_client.py           # End-to-end client app (local keys, TOFU pinning, QSPK upload)
 ├── static/
 │   ├── index.html             # Single-Page Web Application
 │   ├── css/
@@ -184,7 +239,7 @@ Project/
 
 ---
 
-## 7. Quickstart & Verification Guide
+## 10. Quickstart & Verification Guide
 
 ### Prerequisites
 - Python 3.10+
@@ -225,12 +280,12 @@ Delete the backup once you no longer need it.
 
 ---
 
-## 8. Security Notes & Known Limitations
+## 11. Security Notes & Known Limitations
 
-- **Server is trusted while running.** Encryption and decryption run on the server; it briefly sees the password and unlocked keys during a request. Vault sealing protects keys **at rest** (a stolen database), not against a malicious running server. Moving the cryptography into the browser (WebCrypto + a WASM ML-KEM/ML-DSA build) or a separate client is the main next step towards true end-to-end zero trust.
+- **Web demo mode trusts the running server.** In the browser UI, encryption runs on the server, which briefly sees the password and unlocked keys during a request (vault sealing protects keys at rest only). **The client app removes this**: its keys never leave the user's machine. A browser version of the client (WebCrypto + a WASM ML-KEM/ML-DSA build) is future work.
 - **No forward secrecy.** Every package is encapsulated to the recipient's long-term KEM key; compromising that key later exposes all past traffic to it. Signed, rotating prekeys (as in Signal's PQXDH) would fix this.
-- **Self-certified keys.** Fingerprints are shown for out-of-band comparison; the manifest fingerprint checks detect substitution after the fact but cannot stop a lying key directory.
+- **Self-certified keys.** The client app pins contact keys on first use and refuses changed keys, which stops a lying key directory *after* first contact; the very first contact still relies on comparing fingerprints out-of-band (as in Signal). The web demo only detects substitution after the fact.
 - **Size leakage.** Filenames, MIME types, exact sizes and plaintext digests are encrypted, but chunk count and package size still reveal the approximate file size (padding would hide it).
-- **Wire format.** Packages are hex inside JSON (about 2x expansion); a binary framing would remove this overhead.
+- **Whole-file processing.** Files are encrypted in 64 KB chunks but held in memory as a whole; true streaming would cap memory for very large files.
 
 See `CHANGES.md` for the full list of v1.1 changes and the vulnerabilities they fix.

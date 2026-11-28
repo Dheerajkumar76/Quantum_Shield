@@ -48,7 +48,19 @@ class BenchmarkRequest(BaseModel):
     iterations: int = Field(default=10, ge=1, le=100, description="Measured repetitions per file workload")
     primitive_iterations: int = Field(default=300, ge=10, le=5000, description="Measured repetitions per primitive")
     warmup: int = Field(default=20, ge=0, le=500, description="Untimed warm-up repetitions per primitive")
+    include_algorithms: bool = Field(default=True, description="Also run the per-algorithm comparison sweep")
+    algorithm_iterations: int = Field(default=200, ge=5, le=2000, description="Max repetitions per algorithm operation")
 
 
 class SecurityTestRunRequest(BaseModel):
     test_ids: Optional[List[str]] = Field(default=None, description="Specific security tests to run or all if None")
+
+
+class PublicKeyRegistration(BaseModel):
+    """Client-managed identity: public keys plus a proof-of-possession signature."""
+    user_id: str
+    display_name: str
+    profile: str
+    kem_pk_hex: str
+    sig_pk_hex: str
+    proof_signature_hex: str

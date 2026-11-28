@@ -12,8 +12,8 @@ Methodology (v1.1):
 - Garbage collector disabled inside each timed region; perf_counter_ns timer.
 - Every primitive is timed in isolation (encapsulation always targets the same key pair,
   so key generation cost never leaks into encapsulation numbers).
-- Workloads report cryptographic time separately from JSON/hex serialisation, because
-  the wire format (hex inside JSON) doubles payload size and would otherwise dominate.
+- Workloads report cryptographic time separately from serialisation, for both the v1.1
+  JSON+hex wire format and the v1.2 binary QSPK format (see crypto/wire.py).
 - Reported statistics: n, mean, std, median with a distribution-free 95% confidence
   interval (order-statistic method), p5 / p95, min, max.
 """
@@ -30,6 +30,7 @@ import cryptography
 import psutil
 
 from backend.crypto.envelope import TransferEnvelope
+from backend.crypto.wire import pack_package, unpack_package
 from backend.crypto.profiles import get_profile
 from backend.crypto.primitives import pq_backend_available
 from backend.corpus_generator import ensure_corpus, get_corpus_file_bytes
@@ -193,6 +194,8 @@ class BenchmarkRunner:
                 decrypt(encrypt())
 
             enc_ms, dec_ms, ser_ms, deser_ms, e2e_ms, tput = [], [], [], [], [], []
+            pack_ms, unpack_ms = [], []
+            binary_size = 0
             wire_size = 0
             rss_before = process.memory_info().rss
             rss_peak = rss_before
@@ -202,6 +205,9 @@ class BenchmarkRunner:
                 ser_ms.append(_time_ms(lambda: box.__setitem__("wire", json.dumps(box["pkg"]))))
                 wire_size = len(box["wire"])
                 deser_ms.append(_time_ms(lambda: box.__setitem__("pkg2", json.loads(box["wire"]))))
+                pack_ms.append(_time_ms(lambda: box.__setitem__("bin", pack_package(box["pkg"]))))
+                binary_size = len(box["bin"])
+                unpack_ms.append(_time_ms(lambda: box.__setitem__("pkg3", unpack_package(box["bin"]))))
                 dec_ms.append(_time_ms(lambda: box.__setitem__("out", decrypt(box["pkg2"]))))
                 if box["out"][0] != data:
                     raise RuntimeError("Benchmark round-trip mismatch")
@@ -211,23 +217,13 @@ class BenchmarkRunner:
                 tput.append(size_mb / (total / 1000.0) if total > 0 else 0.0)
                 del box
 
-            # Binary-equivalent size: what the package would be without hex/JSON encoding.
-            pkg = encrypt()
-            binary_size = (
-                sum(len(c["ciphertext_hex"]) // 2 + len(c["nonce_hex"]) // 2 for c in pkg["chunks"])
-                + len(pkg["kem_ciphertext_hex"]) // 2 + len(pkg["signature_hex"]) // 2
-                + len(pkg["wrapped_dek"]["ciphertext_hex"]) // 2 + 12
-                + len(pkg["encrypted_header"]["ciphertext_hex"]) // 2 + 12
-                + len(json.dumps(pkg["manifest"]))
-            )
-
             results.append({
                 "filename": filename,
                 "file_size_bytes": size,
                 "file_size_formatted": f"{size/1024:.1f} KB" if size < 1024 * 1024 else f"{size/(1024*1024):.2f} MB",
                 "iterations": iterations,
                 "package_wire_size_bytes": wire_size,
-                "package_binary_size_bytes": binary_size,
+                "binary_wire_size_bytes": binary_size,
                 "overhead_bytes": wire_size - size,
                 "overhead_pct": round((wire_size - size) / size * 100.0, 2) if size else 0.0,
                 "binary_overhead_bytes": binary_size - size,
@@ -236,6 +232,8 @@ class BenchmarkRunner:
                 "decrypt_ms": calculate_stats(dec_ms),
                 "serialize_ms": calculate_stats(ser_ms),
                 "deserialize_ms": calculate_stats(deser_ms),
+                "binary_pack_ms": calculate_stats(pack_ms),
+                "binary_unpack_ms": calculate_stats(unpack_ms),
                 "e2e_ms": calculate_stats(e2e_ms),
                 "throughput_mb_s": calculate_stats(tput, digits=2),
                 "memory_peak_delta_mb": round(max(0, rss_peak - rss_before) / (1024 * 1024), 2),
@@ -252,6 +250,8 @@ class BenchmarkRunner:
         iterations: int = 10,
         primitive_iterations: int = 300,
         warmup: int = 20,
+        include_algorithms: bool = True,
+        algorithm_iterations: int = 200,
     ) -> Dict[str, Any]:
         suite = {
             "timestamp": time.time(),
@@ -268,6 +268,9 @@ class BenchmarkRunner:
                 pid, iterations=primitive_iterations, warmup=warmup)
             suite["workload_benchmarks"][pid] = cls.run_workload_benchmarks(
                 pid, test_files=list(test_files), iterations=iterations)
+        if include_algorithms:
+            from backend.algorithm_comparison import run_algorithm_comparison
+            suite["algorithm_comparison"] = run_algorithm_comparison(iterations=algorithm_iterations)
         suite["system_info"] = cls.get_system_metadata()   # captured after the run (peak RSS)
         save_benchmark_result(suite)
         return suite

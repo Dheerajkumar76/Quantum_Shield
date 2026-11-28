@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -21,7 +21,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from backend.database import (
     init_db,
     create_user,
+    create_public_user,
     UserExistsError,
+    get_transfer_blob,
+    get_messages_for_recipient,
     get_user,
     get_all_users,
     unlock_user_vault,
@@ -37,7 +40,9 @@ from backend.database import (
     get_latest_benchmark_result,
 )
 from backend.crypto.profiles import get_profile, PROFILES
-from backend.crypto.envelope import TransferEnvelope, MessageEnvelope
+from backend.crypto.envelope import TransferEnvelope, MessageEnvelope, canonical_json
+from backend.crypto.primitives import compute_key_fingerprint
+from backend.crypto.wire import unpack_package
 from backend.crypto.primitives import (
     AuthenticationFailure,
     CryptoError,
@@ -51,7 +56,7 @@ from backend.corpus_generator import (
 )
 from backend.benchmark_runner import BenchmarkRunner
 from backend.security_tester import SecurityTester
-from backend.models import BenchmarkRequest
+from backend.models import BenchmarkRequest, PublicKeyRegistration
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
@@ -97,7 +102,11 @@ def _unlock(user_id: str, password: str) -> Dict[str, Any]:
     except CryptoError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if vault is None:
-        raise HTTPException(status_code=400, detail=f"No private key vault for '{user_id}'")
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{user_id}' is a client-managed identity: its private keys live only in the "
+                   f"QuantumShield client app (client/qs_client.py), so the server cannot use them",
+        )
     return vault
 
 
@@ -223,6 +232,171 @@ def generate_user_identity(
         "profile": profile,
         "public_keys": pub,
     }
+
+
+# ==============================================================================
+# Client-side (end-to-end) API
+# The QuantumShield client (client/qs_client.py) generates keys, encrypts,
+# signs, verifies and decrypts on the user's own machine. These endpoints only
+# ever see public keys and ciphertext.
+# ==============================================================================
+
+REGISTRATION_PURPOSE = "QuantumShield-register-v1"
+EXPECTED_KEY_SIZES = {
+    "classical": (32, 32),
+    "post-quantum": (1184, 1952),
+    "hybrid": (32 + 1184, 32 + 1952),
+}
+
+
+def registration_message(user_id: str, display_name: str, profile: str, kem_pk_hex: str, sig_pk_hex: str) -> bytes:
+    """Bytes the client signs to prove it holds the signing key it registers."""
+    return canonical_json({
+        "purpose": REGISTRATION_PURPOSE, "user_id": user_id, "display_name": display_name,
+        "profile": profile, "kem_pk_hex": kem_pk_hex, "sig_pk_hex": sig_pk_hex,
+    })
+
+
+@app.post("/api/users/register-public")
+def register_public_identity(req: PublicKeyRegistration):
+    """
+    Registers a client-managed identity. The server receives public keys only and
+    checks a proof-of-possession signature, so nobody can register a key pair
+    they do not hold. Fingerprints are computed here, never trusted from the client.
+    """
+    if not USER_ID_RE.match(req.user_id):
+        raise HTTPException(status_code=400, detail="user_id must be 2-32 characters: letters, digits, '_', '-' or '.'")
+    display_name = req.display_name.strip()
+    if not display_name or len(display_name) > 64:
+        raise HTTPException(status_code=400, detail="display_name must be 1-64 characters")
+    if req.profile not in PROFILES:
+        raise HTTPException(status_code=400, detail=f"Unknown profile '{req.profile}'")
+    try:
+        kem_pk = bytes.fromhex(req.kem_pk_hex)
+        sig_pk = bytes.fromhex(req.sig_pk_hex)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Public keys must be hex")
+    if (len(kem_pk), len(sig_pk)) != EXPECTED_KEY_SIZES[req.profile]:
+        raise HTTPException(status_code=400, detail=f"Public key sizes do not match the '{req.profile}' suite")
+    public_keys = {
+        "profile": req.profile,
+        "kem_pk_hex": req.kem_pk_hex,
+        "sig_pk_hex": req.sig_pk_hex,
+        "kem_fingerprint": compute_key_fingerprint(kem_pk),
+        "sig_fingerprint": compute_key_fingerprint(sig_pk),
+    }
+    try:
+        get_profile(req.profile).verify_manifest(
+            public_keys, registration_message(req.user_id, display_name, req.profile, req.kem_pk_hex, req.sig_pk_hex),
+            req.proof_signature_hex,
+        )
+    except (AuthenticationFailure, CryptoError):
+        raise HTTPException(status_code=400, detail="Proof-of-possession signature is invalid")
+    if get_user(req.user_id):
+        raise HTTPException(status_code=409, detail=f"Identity '{req.user_id}' already exists")
+    try:
+        create_public_user(req.user_id, display_name, req.profile, public_keys)
+    except UserExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    log_security_event("IDENTITY_REGISTERED", req.user_id, None,
+                       f"Client-managed {req.profile} identity registered (public keys only)", "SUCCESS")
+    return {"user_id": req.user_id, "profile": req.profile, "public_keys": public_keys, "client_managed": True}
+
+
+def _verify_sender_signature(manifest: Dict[str, Any], signature_hex: str, sender: Dict[str, Any]) -> None:
+    profile = get_profile(manifest.get("profile"))
+    profile.verify_manifest(sender["public_keys"], canonical_json(manifest), signature_hex)
+
+
+MAX_UPLOAD_BYTES = 400 * 1024 * 1024
+
+
+@app.post("/api/transfers/upload")
+async def upload_encrypted_package(request: Request):
+    """
+    Accepts a package that was encrypted and signed on the client, in QSPK binary
+    form. The server checks structure, addressing and the sender's signature
+    (so it only stores authentic packages) and de-duplicates on the signed ID.
+    It cannot decrypt anything.
+    """
+    body = await request.body()
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Package too large")
+    try:
+        pkg = unpack_package(body)
+        manifest = pkg["manifest"]
+        if manifest.get("version") != TransferEnvelope.PROTOCOL_VERSION:
+            raise CryptoError("Unsupported protocol version")
+        sender_id = manifest["sender"]["user_id"]
+        recipient_id = manifest["recipient"]["user_id"]
+    except (CryptoError, KeyError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=f"Malformed package: {e}")
+    sender, recipient = get_user(sender_id), get_user(recipient_id)
+    if not sender or not recipient:
+        raise HTTPException(status_code=404, detail="Sender or recipient not registered")
+    if not (sender["profile"] == recipient["profile"] == manifest.get("profile")):
+        raise HTTPException(status_code=400, detail="Profile mismatch between package and registered identities")
+    try:
+        # Signature + every ciphertext binding; needs no private keys.
+        TransferEnvelope.verify_without_keys(pkg, sender["public_keys"])
+    except (AuthenticationFailure, CryptoError, ValueError) as e:
+        log_security_event("UPLOAD_REJECTED", sender_id, recipient_id, f"Upload failed integrity check: {e}", "BLOCKED")
+        raise HTTPException(status_code=400, detail=f"Package failed integrity/signature check: {e}")
+    try:
+        store_transfer_package(pkg["package_id"], sender_id, recipient_id, manifest["profile"], pkg)
+    except ValueError as e:
+        log_security_event("REPLAY_ATTACK", sender_id, recipient_id, str(e), "BLOCKED")
+        raise HTTPException(status_code=409, detail=str(e))
+    log_security_event("TRANSFER_UPLOADED", sender_id, recipient_id,
+                       f"Client-encrypted package {pkg['package_id']} stored ({len(body)} bytes, QSPK)", "SUCCESS")
+    return {"status": "stored", "package_id": pkg["package_id"], "size_bytes": len(body)}
+
+
+@app.get("/api/transfers/{package_id}/download")
+def download_encrypted_package(package_id: str):
+    """Returns the stored ciphertext package in QSPK binary form for client-side decryption."""
+    blob = get_transfer_blob(package_id)
+    if blob is None:
+        raise HTTPException(status_code=404, detail="Transfer package not found")
+    return Response(content=blob, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{package_id}.qspk"'})
+
+
+@app.post("/api/messages/upload")
+async def upload_encrypted_message(request: Request):
+    """Stores a message that was encrypted and signed on the client."""
+    try:
+        payload = await request.json()
+        manifest = payload["manifest"]
+        if manifest.get("version") != MessageEnvelope.PROTOCOL_VERSION:
+            raise CryptoError("Unsupported message protocol version")
+        sender_id, recipient_id = manifest["sender_id"], manifest["recipient_id"]
+        if len(payload.get("ciphertext_hex", "")) > 2 * 64 * 1024:
+            raise CryptoError("Message too large")
+    except (CryptoError, KeyError, TypeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=f"Malformed message: {e}")
+    sender, recipient = get_user(sender_id), get_user(recipient_id)
+    if not sender or not recipient:
+        raise HTTPException(status_code=404, detail="Sender or recipient not registered")
+    if not (sender["profile"] == recipient["profile"] == manifest.get("profile")):
+        raise HTTPException(status_code=400, detail="Profile mismatch")
+    try:
+        _verify_sender_signature(manifest, payload["signature_hex"], sender)
+    except (AuthenticationFailure, CryptoError, ValueError, KeyError):
+        raise HTTPException(status_code=400, detail="Sender signature does not verify")
+    try:
+        store_encrypted_message(payload.get("message_id"), sender_id, recipient_id, manifest["profile"], payload)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"status": "stored", "message_id": payload.get("message_id")}
+
+
+@app.get("/api/messages/inbox/{user_id}")
+def message_inbox(user_id: str):
+    """Encrypted messages addressed to user_id (ciphertext only; decrypt on the client)."""
+    if not get_user(user_id):
+        raise HTTPException(status_code=404, detail="User not found")
+    return get_messages_for_recipient(user_id)
 
 
 # ==============================================================================
@@ -663,7 +837,18 @@ def run_benchmarks(req: BenchmarkRequest):
         iterations=req.iterations,
         primitive_iterations=req.primitive_iterations,
         warmup=req.warmup,
+        include_algorithms=req.include_algorithms,
+        algorithm_iterations=req.algorithm_iterations,
     )
+
+
+@app.post("/api/benchmarks/algorithms")
+def run_algorithm_sweep(iterations: int = Form(200)):
+    """Runs only the per-algorithm comparison (KEMs and signatures side by side)."""
+    from backend.algorithm_comparison import run_algorithm_comparison
+    if not 5 <= iterations <= 2000:
+        raise HTTPException(status_code=400, detail="iterations must be between 5 and 2000")
+    return run_algorithm_comparison(iterations=iterations)
 
 
 @app.get("/api/benchmarks/latest")
@@ -677,6 +862,7 @@ def get_latest_benchmarks():
             iterations=5,
             primitive_iterations=100,
             warmup=10,
+            include_algorithms=False,
         )
     return res
 

@@ -366,6 +366,33 @@
           </table>
         </div>
       </div>
+
+      <!-- Algorithm Comparison Sweep -->
+      <div class="glass-card" style="margin-top: 24px;">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Algorithm Comparison: KEMs &amp; Signatures</h3>
+            <p class="card-subtitle">Why ML-KEM-768 + ML-DSA-65? Classical baselines vs. every NIST post-quantum option at each security category. Median ms; bytes.</p>
+          </div>
+          <button class="btn btn-outline btn-sm" id="btn-run-algorithm-sweep">Run Algorithm Sweep (~20 s)</button>
+        </div>
+        <div id="algorithm-comparison-body" style="overflow-x:auto;">
+          <p style="color:var(--text-muted); font-size:13px;">Run the full benchmark suite or the algorithm sweep to populate this comparison.</p>
+        </div>
+      </div>
+
+      <!-- Wire Format Comparison -->
+      <div class="glass-card" style="margin-top: 24px;">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Wire Format: JSON+hex (v1.1) vs. Binary QSPK (v1.2)</h3>
+            <p class="card-subtitle">Same cryptography, different encoding. Package size and serialisation time per file.</p>
+          </div>
+        </div>
+        <div id="wire-format-body" style="overflow-x:auto;">
+          <p style="color:var(--text-muted); font-size:13px;">Run the full benchmark suite to populate this comparison.</p>
+        </div>
+      </div>
     </section>
 
     <!-- ========================================================================
@@ -408,7 +435,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Create Identity</h2>
-            <p class="card-subtitle">Keys are generated for the chosen suite; private keys are sealed with your password (scrypt + AES-256-GCM) before storage</p>
+            <p class="card-subtitle">Web demo identities: keys are generated on the server and sealed with your password (scrypt + AES-256-GCM). For true end-to-end identities whose keys never reach the server, use the client app: <code>python client/qs_client.py register &lt;user&gt; --name "..."</code></p>
           </div>
         </div>
         <form id="create-identity-form" autocomplete="off">

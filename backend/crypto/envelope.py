@@ -312,6 +312,64 @@ class TransferEnvelope:
             raise CryptoError(f"Malformed transfer package: {type(exc).__name__}: {exc}") from exc
 
     @classmethod
+    def _check_bindings(cls, package, manifest):
+        """Checks every ciphertext component against the SHA-256 bindings in the manifest.
+        Needs no keys, so the server can run it on upload as well."""
+        bindings = manifest["bindings"]
+        kem_ct = bytes.fromhex(package["kem_ciphertext_hex"])
+        if not _ct_equal(_sha256_hex(kem_ct), bindings["kem_ciphertext_sha256"]):
+            raise AuthenticationFailure("KEM ciphertext does not match signed binding (substituted key encapsulation)")
+        dek_nonce = bytes.fromhex(package["wrapped_dek"]["nonce_hex"])
+        wrapped_dek = bytes.fromhex(package["wrapped_dek"]["ciphertext_hex"])
+        if not _ct_equal(_sha256_hex(dek_nonce + wrapped_dek), bindings["wrapped_dek_sha256"]):
+            raise AuthenticationFailure("Wrapped DEK does not match signed binding")
+        header_nonce = bytes.fromhex(package["encrypted_header"]["nonce_hex"])
+        header_ct = bytes.fromhex(package["encrypted_header"]["ciphertext_hex"])
+        if not _ct_equal(_sha256_hex(header_nonce + header_ct), bindings["encrypted_header_sha256"]):
+            raise AuthenticationFailure("Encrypted metadata header does not match signed binding")
+
+        chunks = package.get("chunks", [])
+        expected_count = manifest["chunks"]["chunk_count"]
+        if not isinstance(expected_count, int) or expected_count < 1:
+            raise CryptoError("Invalid chunk count in manifest")
+        if len(chunks) != expected_count:
+            raise AuthenticationFailure(
+                f"Chunk count mismatch: expected {expected_count}, received {len(chunks)} (truncation or injection)"
+            )
+        stream_hasher = _ChunkStreamHasher()
+        parsed_chunks = []
+        for chunk in chunks:
+            nonce = bytes.fromhex(chunk["nonce_hex"])
+            ct_with_tag = bytes.fromhex(chunk["ciphertext_hex"])
+            stream_hasher.update(nonce, ct_with_tag)
+            parsed_chunks.append((chunk.get("index"), nonce, ct_with_tag))
+        if not _ct_equal(stream_hasher.hexdigest(), manifest["chunks"]["ciphertext_sha256"]):
+            raise AuthenticationFailure("Ciphertext stream digest mismatch: chunks modified, reordered, dropped or replaced")
+        return kem_ct, dek_nonce, wrapped_dek, header_nonce, header_ct, parsed_chunks, expected_count
+
+    @classmethod
+    def verify_without_keys(cls, package: Dict[str, Any], sender_public_keys: Dict[str, Any]) -> None:
+        """
+        Everything a store-and-forward server can check without any private key:
+        protocol version, package-ID binding, sender signature and all ciphertext
+        bindings. Used on upload so tampered packages are refused early; the
+        recipient still runs the full validation.
+        """
+        try:
+            manifest = package["manifest"]
+            if manifest.get("version") != cls.PROTOCOL_VERSION:
+                raise AuthenticationFailure("Unsupported protocol version")
+            if package.get("package_id") != manifest["transfer_id"]:
+                raise AuthenticationFailure("Package ID does not match signed transfer ID")
+            profile = get_profile(manifest["profile"])
+            profile.verify_manifest(sender_public_keys, canonical_json(manifest), package["signature_hex"])
+            cls._check_bindings(package, manifest)
+        except (AuthenticationFailure, CryptoError):
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise CryptoError(f"Malformed transfer package: {exc}") from exc
+
+    @classmethod
     def _decrypt(cls, package, recipient_id, recipient_private_vault, sender_public_keys,
                  recipient_public_keys, expected_profile, max_age_seconds):
         manifest = package.get("manifest")
@@ -350,36 +408,8 @@ class TransferEnvelope:
         profile.verify_manifest(sender_public_keys, canonical_json(manifest), signature_hex)
 
         # 6. Every ciphertext component must match its signed binding
-        bindings = manifest["bindings"]
-        kem_ct = bytes.fromhex(package["kem_ciphertext_hex"])
-        if not _ct_equal(_sha256_hex(kem_ct), bindings["kem_ciphertext_sha256"]):
-            raise AuthenticationFailure("KEM ciphertext does not match signed binding (substituted key encapsulation)")
-        dek_nonce = bytes.fromhex(package["wrapped_dek"]["nonce_hex"])
-        wrapped_dek = bytes.fromhex(package["wrapped_dek"]["ciphertext_hex"])
-        if not _ct_equal(_sha256_hex(dek_nonce + wrapped_dek), bindings["wrapped_dek_sha256"]):
-            raise AuthenticationFailure("Wrapped DEK does not match signed binding")
-        header_nonce = bytes.fromhex(package["encrypted_header"]["nonce_hex"])
-        header_ct = bytes.fromhex(package["encrypted_header"]["ciphertext_hex"])
-        if not _ct_equal(_sha256_hex(header_nonce + header_ct), bindings["encrypted_header_sha256"]):
-            raise AuthenticationFailure("Encrypted metadata header does not match signed binding")
-
-        chunks = package.get("chunks", [])
-        expected_count = manifest["chunks"]["chunk_count"]
-        if not isinstance(expected_count, int) or expected_count < 1:
-            raise CryptoError("Invalid chunk count in manifest")
-        if len(chunks) != expected_count:
-            raise AuthenticationFailure(
-                f"Chunk count mismatch: expected {expected_count}, received {len(chunks)} (truncation or injection)"
-            )
-        stream_hasher = _ChunkStreamHasher()
-        parsed_chunks = []
-        for chunk in chunks:
-            nonce = bytes.fromhex(chunk["nonce_hex"])
-            ct_with_tag = bytes.fromhex(chunk["ciphertext_hex"])
-            stream_hasher.update(nonce, ct_with_tag)
-            parsed_chunks.append((chunk.get("index"), nonce, ct_with_tag))
-        if not _ct_equal(stream_hasher.hexdigest(), manifest["chunks"]["ciphertext_sha256"]):
-            raise AuthenticationFailure("Ciphertext stream digest mismatch: chunks modified, reordered, dropped or replaced")
+        kem_ct, dek_nonce, wrapped_dek, header_nonce, header_ct, parsed_chunks, expected_count = \
+            cls._check_bindings(package, manifest)
 
         # 7. Decapsulate, derive KEK, unwrap DEK
         shared_secret = profile.decapsulate_from_ciphertext(recipient_private_vault, package["kem_ciphertext_hex"])

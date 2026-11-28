@@ -11,3 +11,6 @@ __pycache__/
 .venv/
 venv/
 /Project
+
+# Files decrypted by the client app (default --out folder)
+received/

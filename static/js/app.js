@@ -250,7 +250,7 @@ async function refreshUsers() {
       activeSelect.innerHTML = list.length === 0
         ? '<option value="">(create an identity first)</option>'
         : list.map(u =>
-            `<option value="${escapeHtml(u.user_id)}">${escapeHtml(u.display_name)} (${escapeHtml(u.profile)})</option>`
+            `<option value="${escapeHtml(u.user_id)}">${escapeHtml(u.display_name)} (${escapeHtml(u.profile)}${u.client_managed ? ', client app' : ''})</option>`
           ).join('');
       if (AppState.activeUser && AppState.users[AppState.activeUser]) {
         activeSelect.value = AppState.activeUser;
@@ -331,6 +331,28 @@ function setupForms() {
   if (benchBtn) {
     benchBtn.addEventListener('click', async () => {
       await handleRunBenchmark();
+    });
+  }
+
+  // Algorithm sweep only
+  const algoBtn = document.getElementById('btn-run-algorithm-sweep');
+  if (algoBtn) {
+    algoBtn.addEventListener('click', async () => {
+      algoBtn.disabled = true;
+      algoBtn.textContent = 'Running sweep...';
+      try {
+        const fd = new FormData();
+        fd.append('iterations', '200');
+        const res = await fetch('/api/benchmarks/algorithms', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Sweep failed');
+        renderAlgorithmComparison(data);
+      } catch (err) {
+        alert(`Algorithm sweep failed: ${err.message}`);
+      } finally {
+        algoBtn.disabled = false;
+        algoBtn.textContent = 'Run Algorithm Sweep (~20 s)';
+      }
     });
   }
 
@@ -771,6 +793,8 @@ async function handleRunBenchmark() {
         iterations: 10,
         primitive_iterations: 300,
         warmup: 20,
+        include_algorithms: true,
+        algorithm_iterations: 200,
       }),
     });
     const data = await res.json();
@@ -785,6 +809,78 @@ async function handleRunBenchmark() {
       btn.textContent = 'Run Full Benchmark Suite';
     }
   }
+}
+
+function renderAlgorithmComparison(cmp) {
+  const body = document.getElementById('algorithm-comparison-body');
+  if (!body || !cmp || !cmp.algorithms) return;
+  const med = st => (st ? st.median : '-');
+  const n = st => (st ? st.n : '-');
+  const cat = a => a.nist_category ? `Cat ${a.nist_category}` : '<span style="color:#f87171;">none (Shor)</span>';
+  const highlight = a => (a.algorithm === 'ML-KEM-768' || a.algorithm === 'ML-DSA-65') ? ' style="background:rgba(16,185,129,0.08);"' : '';
+  const kems = cmp.algorithms.filter(a => a.type === 'KEM');
+  const sigs = cmp.algorithms.filter(a => a.type === 'Signature');
+  const kemRows = kems.map(a => `
+    <tr${highlight(a)}>
+      <td><strong>${escapeHtml(a.algorithm)}</strong><br><span style="font-size:11px; color:var(--text-dim);">${escapeHtml(a.family)} · ${escapeHtml(a.standard)}</span></td>
+      <td>${cat(a)}</td>
+      <td class="num-cell">${a.sizes_bytes.public_key}</td>
+      <td class="num-cell">${a.sizes_bytes.ciphertext}</td>
+      <td class="num-cell">${med(a.timings_ms.keygen)}</td>
+      <td class="num-cell">${med(a.timings_ms.encapsulate)}</td>
+      <td class="num-cell">${med(a.timings_ms.decapsulate)}</td>
+    </tr>`).join('');
+  const sigRows = sigs.map(a => `
+    <tr${highlight(a)}>
+      <td><strong>${escapeHtml(a.algorithm)}</strong><br><span style="font-size:11px; color:var(--text-dim);">${escapeHtml(a.family)} · ${escapeHtml(a.standard)}</span></td>
+      <td>${cat(a)}</td>
+      <td class="num-cell">${a.sizes_bytes.public_key}</td>
+      <td class="num-cell">${a.sizes_bytes.signature}</td>
+      <td class="num-cell">${med(a.timings_ms.keygen)}</td>
+      <td class="num-cell" title="n=${n(a.timings_ms.sign)}">${med(a.timings_ms.sign)}</td>
+      <td class="num-cell">${med(a.timings_ms.verify)}</td>
+    </tr>`).join('');
+  body.innerHTML = `
+    <table class="benchmark-table" style="margin-bottom:18px;">
+      <thead><tr><th>KEM</th><th>NIST level</th><th>Public key (B)</th><th>Ciphertext (B)</th><th>KeyGen (ms)</th><th>Encaps (ms)</th><th>Decaps (ms)</th></tr></thead>
+      <tbody>${kemRows}</tbody>
+    </table>
+    <table class="benchmark-table">
+      <thead><tr><th>Signature</th><th>NIST level</th><th>Public key (B)</th><th>Signature (B)</th><th>KeyGen (ms)</th><th>Sign (ms)</th><th>Verify (ms)</th></tr></thead>
+      <tbody>${sigRows}</tbody>
+    </table>
+    <p style="font-size:11px; color:var(--text-dim); margin-top:8px;">
+      Highlighted rows are the algorithms QuantumShield uses. Up to ${Number(cmp.iterations_max)} runs or ${Number(cmp.time_budget_s_per_op)} s per operation (hover a Sign cell for n).
+      ${cmp.skipped && cmp.skipped.length ? 'Not available in this liboqs build: ' + escapeHtml(cmp.skipped.join(', ')) : ''}
+    </p>`;
+}
+
+function renderWireFormatComparison(workloads) {
+  const body = document.getElementById('wire-format-body');
+  if (!body || !workloads) return;
+  const rows = [];
+  Object.entries(workloads).forEach(([pid, list]) => {
+    (list || []).forEach(w => {
+      if (w.binary_wire_size_bytes === undefined) return;
+      const saving = (100 * (1 - w.binary_wire_size_bytes / w.package_wire_size_bytes)).toFixed(1);
+      rows.push(`
+        <tr>
+          <td>${escapeHtml(pid)}</td>
+          <td>${escapeHtml(w.filename)} <span style="font-size:11px; color:var(--text-dim);">(${escapeHtml(w.file_size_formatted)})</span></td>
+          <td class="num-cell">${formatBytes(w.package_wire_size_bytes)} <span style="color:var(--text-dim);">(+${w.overhead_pct}%)</span></td>
+          <td class="num-cell" style="color:#34d399;">${formatBytes(w.binary_wire_size_bytes)} <span style="color:var(--text-dim);">(+${w.binary_overhead_pct}%)</span></td>
+          <td class="num-cell" style="color:#34d399;">-${saving}%</td>
+          <td class="num-cell">${w.serialize_ms.median} / ${w.deserialize_ms.median}</td>
+          <td class="num-cell" style="color:#34d399;">${w.binary_pack_ms.median} / ${w.binary_unpack_ms.median}</td>
+        </tr>`);
+    });
+  });
+  if (!rows.length) return;
+  body.innerHTML = `
+    <table class="benchmark-table">
+      <thead><tr><th>Profile</th><th>File</th><th>JSON+hex size</th><th>Binary size</th><th>Saving</th><th>JSON ser/deser (ms)</th><th>Binary pack/unpack (ms)</th></tr></thead>
+      <tbody>${rows.join('')}</tbody>
+    </table>`;
 }
 
 function fmtStat(st) {
@@ -825,6 +921,9 @@ function renderBenchmarkCharts(data) {
     { label: 'Composite Sig', value: primitives.hybrid?.artifact_sizes_bytes.signature, color: '#ec4899' },
   ].filter(d => typeof d.value === 'number');
   QSCharts.renderBarChart('chart-artifact-sizes', sizes, { yLabel: 'Size (Bytes)', unit: 'B' });
+
+  if (data.algorithm_comparison) renderAlgorithmComparison(data.algorithm_comparison);
+  renderWireFormatComparison(workloads);
 
   // Stat cards: measured values only.
   const setStat = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
@@ -972,7 +1071,10 @@ function renderUserDirectory(users) {
   container.innerHTML = users.map(u => {
     return `
       <tr>
-        <td><strong>${escapeHtml(u.display_name)}</strong><br><span style="font-size:11px; color:var(--text-dim);">@${escapeHtml(u.user_id)}</span></td>
+        <td><strong>${escapeHtml(u.display_name)}</strong><br><span style="font-size:11px; color:var(--text-dim);">@${escapeHtml(u.user_id)}</span>
+          ${u.client_managed
+            ? '<br><span class="badge-fips" style="background:rgba(16,185,129,0.15); color:#34d399;" title="Keys generated and stored only in the QuantumShield client app; the server has no vault for this user">End-to-end (client app)</span>'
+            : '<br><span class="badge-fips" style="background:rgba(148,163,184,0.15); color:#cbd5e1;" title="Keys sealed with the user password and stored on the server (web demo mode)">Server vault (web demo)</span>'}</td>
         <td><span class="profile-tag ${profileTagClass(u.profile)}">${escapeHtml(u.profile.toUpperCase())}</span></td>
         <td><span class="key-fingerprint">${escapeHtml(u.public_keys.kem_fingerprint || 'N/A')}</span></td>
         <td><span class="key-fingerprint" style="color:#38bdf8; background:rgba(56,189,248,0.1);">${escapeHtml(u.public_keys.sig_fingerprint || 'N/A')}</span></td>
