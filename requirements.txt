@@ -1,0 +1,11 @@
+cryptography>=50.0.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pycryptodome>=3.20.0
+psutil>=5.9.0
+pydantic>=2.7.0
+python-multipart>=0.0.9
+liboqs-python>=0.16.0
+
+# Optional, for backend/tests/test_api.py:
+# httpx>=0.27.0

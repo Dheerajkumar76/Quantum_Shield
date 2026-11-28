@@ -1,0 +1,13 @@
+# Runtime data (contains sealed key vaults, packages, logs)
+quantumshield.db
+quantumshield_v1_backup_*.db
+
+# Generated benchmark corpus (re-created by backend/corpus_generator.py)
+test_corpus/test_*.bin
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+/Project

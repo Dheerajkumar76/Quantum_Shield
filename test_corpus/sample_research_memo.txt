@@ -1,0 +1,22 @@
+====================================================================
+QUANTUMSHIELD CRYPTOGRAPHIC TRANSITION DIRECTIVE
+Department of Advanced Applied Cryptography & Security Engineering
+Classification: RESTRICTED // POST-QUANTUM EXPERIMENTAL
+====================================================================
+
+Subject: Post-Quantum Cryptographic Migration Roadmap (NIST FIPS 203/204)
+
+Summary:
+Recent advancements in quantum computing necessitate urgent mitigation
+against 'Harvest Now, Decrypt Later' (HNDL) adversarial strategies.
+QuantumShield demonstrates client-side hybrid post-quantum file encryption
+and digital signatures using ML-KEM-768, ML-DSA-65, and AES-256-GCM.
+
+Verification Requirements:
+1. End-to-end sender authentication via ML-DSA-65 signatures.
+2. Nonce-protected authenticated chunked encryption via AES-256-GCM.
+3. Zero-trust transfer server topology (ciphertext only; zero plaintext access).
+4. Comprehensive tamper detection for both ciphertext and transfer manifest.
+
+Authored by: Chief Cryptographic Architect
+QuantumShield Protocol Engineering Group
